@@ -198,14 +198,19 @@ async function seedDemo(): Promise<void> {
     { client: 7, plan: "Nimbus Enterprise", monthsAgo: 6 },
   ];
 
+  // Spread billing days through the month so the revenue chart shows
+  // payments in every calendar month (not all on the same day).
+  const BILLING_DAYS = [4, 7, 10, 13, 16, 19, 23, 27];
+
   const settings = await getSettings();
   let invoicesCreated = 0;
 
   for (const spec of subSpecs) {
     const client = clients[spec.client];
     const plan = planByName(spec.plan);
+    const billingDayOfMonth = BILLING_DAYS[spec.client % BILLING_DAYS.length];
     const startDate = new Date(
-      Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - spec.monthsAgo, Math.min(now.getUTCDate(), 28))
+      Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - spec.monthsAgo, billingDayOfMonth)
     );
     const billingDay = clampBillingDay(startDate);
     let nextInvoiceDate = new Date(startDate);
@@ -222,9 +227,10 @@ async function seedDemo(): Promise<void> {
       status: "active",
     });
 
-    // Generate the historical invoices up to (but not including) the current period.
-    const currentPeriod = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), billingDay));
-    while (nextInvoiceDate < currentPeriod) {
+    // Generate invoices for every period that has already started (same rule
+    // as the production cron: issue when nextInvoiceDate <= today).
+    const todayUtc = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+    while (nextInvoiceDate <= todayUtc) {
       const periodStart = new Date(nextInvoiceDate);
       const periodEnd = addMonthsClamped(periodStart, months);
       const dueDate = new Date(periodStart.getTime() + settings.invoiceDueDays * 86400000);
@@ -236,12 +242,19 @@ async function seedDemo(): Promise<void> {
         unitPrice: plan.price,
         amount: r2(plan.price),
       };
+      const items = [item];
       const subtotal = item.amount;
       const tax = r2((subtotal * settings.invoiceTaxRate) / 100);
       const seq = await nextSequence(`invoice:${periodStart.getUTCFullYear()}`);
 
-      // ~85% of invoices get paid, the rest stay pending (gives the dashboard variety)
+      // ~85% of invoices get paid (dashboard variety); the rest stay pending.
       const paid = Math.random() > 0.15;
+      // Payment lands 2 days after issue, but never in the future.
+      let paidAt = new Date(periodStart.getTime() + 2 * 86400000);
+      if (paidAt > todayUtc) {
+        const daysBack = Math.min(12, Math.max(0, Math.floor((todayUtc.getTime() - periodStart.getTime()) / 86400000)));
+        paidAt = new Date(todayUtc.getTime() - Math.floor(Math.random() * (daysBack + 1)) * 86400000);
+      }
 
       await Invoice.create({
         number: formatInvoiceNumber(settings.invoicePrefix, periodStart.getUTCFullYear(), seq),
@@ -255,14 +268,14 @@ async function seedDemo(): Promise<void> {
         dueDate,
         periodStart,
         periodEnd,
-        items: [item],
+        items,
         subtotal,
         taxRate: settings.invoiceTaxRate,
         tax,
         total: r2(subtotal + tax),
         currency: plan.currency,
         status: paid ? "paid" : "pending",
-        paidAt: paid ? new Date(periodStart.getTime() + 2 * 86400000) : undefined,
+        paidAt: paid ? paidAt : undefined,
         paymentMethod: paid ? "transfer" : undefined,
         periodKey,
       });
