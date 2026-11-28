@@ -45,9 +45,27 @@ export async function generateDueInvoices(now = new Date()): Promise<GenerationR
 
   for (const sub of due) {
     try {
-      const created = await createInvoiceForSubscription(sub as unknown as SubscriptionLike, today);
-      if (created) result.created += 1;
-      else result.skipped += 1;
+      // Catch up: generate every missed period in this run (capped to avoid
+      // runaway loops on corrupt data), advancing until nextInvoiceDate > today.
+      let iterations = 0;
+      while (iterations < 36) {
+        iterations += 1;
+        const current = await Subscription.findById(sub._id).lean();
+        if (!current) break;
+        if (new Date(current.nextInvoiceDate) > today) break;
+
+        const before = new Date(current.nextInvoiceDate).getTime();
+        const created = await createInvoiceForSubscription(
+          current as unknown as SubscriptionLike,
+          today
+        );
+        if (created) result.created += 1;
+        else result.skipped += 1;
+
+        const after = await Subscription.findById(sub._id).select("nextInvoiceDate").lean();
+        const progressed = after && new Date(after.nextInvoiceDate).getTime() > before;
+        if (!progressed) break; // no forward movement → stop to prevent a loop
+      }
     } catch (err) {
       result.errors.push(
         `subscription ${String(sub._id)}: ${err instanceof Error ? err.message : String(err)}`

@@ -33,20 +33,26 @@ export async function enforceGracePeriods(now = new Date()): Promise<SuspensionR
   for (const invoice of unpaid) {
     report.checked += 1;
     const sub = await Subscription.findById(invoice.subscriptionId);
-    if (!sub || sub.status === "cancelled" || sub.status === "suspended") continue;
+    if (!sub || sub.status === "cancelled") continue;
 
     const plan = await Plan.findById(invoice.planId).lean();
     const graceDays = plan?.graceDays ?? 7;
     const graceEndDate = addDays(new Date(invoice.dueDate), graceDays);
     const pastGrace = today > graceEndDate;
 
+    // Past dueDate (that's what the query selected) → the invoice is overdue,
+    // regardless of how many other open invoices the subscription has.
+    if (invoice.status !== "overdue") {
+      invoice.status = "overdue";
+      await invoice.save();
+      report.overdueMarked += 1;
+    }
+
+    // Already cut: no further state changes for sibling invoices.
+    if (sub.status === "suspended") continue;
+
     if (pastGrace) {
       // ── CUT THE SERVICE ──────────────────────────────────────────────
-      if (invoice.status !== "overdue") {
-        invoice.status = "overdue";
-        await invoice.save();
-        report.overdueMarked += 1;
-      }
       sub.status = "suspended";
       sub.suspendedAt = now;
       sub.suspendReason = `Grace period expired for invoice ${invoice.number}`;
@@ -75,11 +81,6 @@ export async function enforceGracePeriods(now = new Date()): Promise<SuspensionR
       });
     } else if (sub.status === "active") {
       // ── WARN: enter grace ────────────────────────────────────────────
-      if (invoice.status !== "overdue") {
-        invoice.status = "overdue";
-        await invoice.save();
-        report.overdueMarked += 1;
-      }
       sub.status = "grace";
       sub.openInvoiceId = invoice._id;
       await sub.save();
