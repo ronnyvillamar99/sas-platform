@@ -18,6 +18,14 @@ const clientSchema = z.object({
     .min(8, "RUC/CÉDULA must be at least 8 characters")
     .max(13, "RUC/CÉDULA must be at most 13 characters")
     .regex(/^[0-9A-Za-z-]+$/, "Only digits, letters and dashes allowed"),
+  externalId: z
+    .string()
+    .trim()
+    .min(2)
+    .max(60)
+    .regex(/^[A-Za-z0-9._-]+$/, "Your app's business code: letters, digits, dot, dash or underscore")
+    .optional()
+    .or(z.literal("")),
   businessName: z.string().trim().min(2).max(200),
   tradeName: z.string().trim().max(200).optional().or(z.literal("")),
   email: z.string().trim().email().max(200).optional().or(z.literal("")),
@@ -51,6 +59,7 @@ clientsRouter.get(
         { tradeName: rx },
         { rucOrCedula: rx },
         { email: rx },
+        { externalId: rx },
       ];
     }
 
@@ -87,6 +96,20 @@ clientsRouter.get(
   })
 );
 
+/** Asserts `externalId` is not already used by another client (case-insensitive). */
+async function assertExternalIdFree(externalId: string | undefined, excludeId?: string): Promise<void> {
+  if (!externalId) return;
+  const rx = new RegExp(`^${externalId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "i");
+  const filter: Record<string, unknown> = { externalId: rx };
+  if (excludeId) filter._id = { $ne: excludeId };
+  const dup = await Client.findOne(filter);
+  if (dup) {
+    throw AppError.conflict(`Business code "${externalId}" is already assigned to another client`, {
+      externalId,
+    });
+  }
+}
+
 /** POST /api/v1/clients */
 clientsRouter.post(
   "/",
@@ -94,8 +117,10 @@ clientsRouter.post(
   asyncHandler(async (req, res) => {
     const dup = await Client.findOne({ rucOrCedula: req.body.rucOrCedula });
     if (dup) throw AppError.conflict("A client with this RUC/CÉDULA already exists");
+    await assertExternalIdFree(req.body.externalId);
 
-    const client = await Client.create(req.body);
+    const payload = { ...req.body, externalId: req.body.externalId || undefined };
+    const client = await Client.create(payload);
     await logActivity({
       type: "client.created",
       clientId: client._id,
@@ -117,6 +142,10 @@ clientsRouter.put(
         _id: { $ne: req.params.id },
       });
       if (dup) throw AppError.conflict("Another client already uses this RUC/CÉDULA");
+    }
+    if (req.body.externalId !== undefined) {
+      await assertExternalIdFree(req.body.externalId, req.params.id);
+      req.body.externalId = req.body.externalId || undefined; // empty string clears it
     }
     const client = await Client.findByIdAndUpdate(req.params.id, req.body, {
       new: true,

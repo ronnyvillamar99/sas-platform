@@ -13,8 +13,8 @@ aplicaciones se conecten de forma genérica.
 
 | Módulo | Qué hace |
 |---|---|
-| **Clientes** | RUC/Cédula, razón social, dirección, código postal, ciudad, contactos. Búsqueda, paginación y archivado seguro. |
-| **Aplicaciones** | Registro de apps conectadas con **API key** (solo se muestra una vez, guardada como hash SHA-256), rotación, webhook firmado (HMAC-SHA256) y **monitoreo por heartbeat** (online / degradada / offline + uptime). |
+| **Clientes** | RUC/Cédula, **código de negocio (`externalId`)**, razón social, dirección, código postal, ciudad, contactos. Búsqueda, paginación y archivado seguro. |
+| **Aplicaciones** | Registro de apps conectadas con **API key** (solo se muestra una vez, guardada como hash SHA-256), rotación, webhook firmado (HMAC-SHA256), **monitoreo por heartbeat** (online / degradada / offline + uptime) y vista de **negocios suscritos con sus IDs**. |
 | **Planes** | Por aplicación: precio, moneda, ciclo (mensual/trimestral/semestral/anual), **días de gracia configurables**, días de prueba, features y límites. |
 | **Suscripción** | Liga cliente ↔ plan; deriva el **día de facturación** de la fecha de contrato y calcula la próxima factura. Máquina de estados `active → grace → suspended → cancelled`. |
 | **Facturación automática** | Cron diario genera la factura el mismo día de contratación (numeración secuencial `FAC-2026-0001`, impuestos configurables, **PDF descargable**). |
@@ -66,12 +66,21 @@ SAS_PLATFORM_URL=http://localhost:4000
 3. Tu aplicación ya puede consultar acceso, cortar/reanudar servicio y recibir webhooks:
 
 ```bash
-curl -X POST http://localhost:4000/api/v1/integrations/access \
+# Lista de negocios de tu app con sus IDs (para facturar / suspender)
+curl -s http://localhost:4000/api/v1/integrations/businesses -H "X-API-Key: $SAS_API_KEY"
+
+# Acceso / corte usando el código de negocio de TU app
+curl -s -X POST http://localhost:4000/api/v1/integrations/access \
   -H "X-API-Key: $SAS_API_KEY" -H "Content-Type: application/json" \
-  -d '{"identifier":"1792145876001"}'
+  -d '{"identifier":"NEG-1042"}'
+
+curl -X POST http://localhost:4000/api/v1/integrations/businesses/NEG-1042/suspend \
+  -H "X-API-Key: $SAS_API_KEY" -H "Content-Type: application/json" \
+  -d '{"reason":"No pago"}'
 ```
 
-El contrato completo está en [`docs/API.md`](docs/API.md).
+El contrato completo está en [`docs/API.md`](docs/API.md), y la librería con el
+middleware de redirect en [`sas-connect`](../sas-connect).
 
 ---
 

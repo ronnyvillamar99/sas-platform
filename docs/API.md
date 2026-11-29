@@ -40,12 +40,14 @@ Errors follow RFC7807-ish shape: `{ error: { code, message, details? } }` with p
 
 ## 2. Clients (JWT)
 
-Client fields: `rucOrCedula`, `businessName` (razón social), `tradeName?`, `email?`, `phone?`,
-`address`, `postalCode`, `city?`, `country?`, `notes?`, `status: "active" | "inactive" | "archived"`.
+Client fields: `externalId?` (**tu código de negocio**, ej. `NEG-1042` — único,
+aceptado en toda la API de integraciones), `rucOrCedula`, `businessName` (razón social), `tradeName?`, `email?`, `phone?`,
+`address`, `postalCode`, `city?`, `country?`, `notes?`,
+`status: "active" | "inactive" | "archived"`.
 
 | Method | Path | Notes |
 |---|---|---|
-| GET | `/clients?page&limit&search&status` | → `{ items, total, page, pages }` |
+| GET | `/clients?page&limit&search&status` | → `{ items, total, page, pages }` — `search` cubre razón social, RUC, email **y `externalId`** |
 | GET | `/clients/:id` | → client + `subscriptions[]` + `invoices[]` (last 20) |
 | POST | `/clients` | validates `rucOrCedula` (8–13 chars), required `businessName`, `address`, `postalCode` |
 | PUT | `/clients/:id` | partial update |
@@ -171,13 +173,18 @@ Used by connected applications through the **SAS Agent** (`sas-connect`) or dire
 | GET | `/integrations/plans` | – | `[{ id, name, code, price, currency, billingCycle, graceDays, status }]` |
 | GET | `/integrations/clients` | `?search=` | clients of this app: `[{ id, businessName, rucOrCedula, email, plan, subscriptionStatus, nextInvoiceDate, access }]` |
 | GET | `/integrations/clients/:identifier` | id, ruc or email | client + subscription + last invoices |
+| GET | `/integrations/businesses` | `?search=&status=` | **businesses (negocios) of this app**: `[{ businessId, clientId, subscriptionId, businessName, rucOrCedula, plan, price, currency, billingCycle, graceDays, subscriptionStatus, nextInvoiceDate, access, accessReason }]` |
+| GET | `/integrations/businesses/:identifier` | business code / ruc / email / id | full profile: business identity + subscriptions + last invoices |
 | POST | `/integrations/access` | `{ identifier }` | `{ allowed, status, plan, reason, graceDays, daysUntilSuspension, nextInvoiceDate }` |
-| POST | `/integrations/subscriptions/:id/suspend` | `{ reason }` | app-requested cut → `{ ok, subscription }` |
+| POST | `/integrations/businesses/:identifier/suspend` | `{ reason? }` | cut by **your business code** → `{ ok, business, subscription }` |
+| POST | `/integrations/businesses/:identifier/resume` | – | `{ ok, business, subscription }` |
+| POST | `/integrations/subscriptions/:id/suspend` | `{ reason? }` | app-requested cut → `{ ok, subscription }` |
 | POST | `/integrations/subscriptions/:id/resume` | – | `{ ok, subscription }` |
 | POST | `/integrations/heartbeat` | `{ agentVersion, appVersion?, metrics? }` | `{ ok, serverTime }` |
 | POST | `/integrations/events` | `{ type, clientId?, message?, metadata? }` | `{ ok }` — stored in activity log |
 
-`identifier` accepts **client id**, **RUC/CÉDULA**, or **email**.
+`identifier` accepts **client id**, **RUC/CÉDULA**, **email** or **`externalId`**
+(the connected application's own business code, e.g. `NEG-1042`).
 
 `access.allowed` is `true` only when a subscription for this app is `active` or `grace`
 and not past `dueDate + graceDays`.

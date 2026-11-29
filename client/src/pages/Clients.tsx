@@ -7,6 +7,7 @@ import { Badge, EmptyState, Modal, Spinner, StatusBadge } from "../components/ui
 
 const EMPTY: Partial<Client> = {
   rucOrCedula: "",
+  externalId: "",
   businessName: "",
   tradeName: "",
   email: "",
@@ -92,7 +93,7 @@ export function ClientsPage() {
           <table className="w-full">
             <thead className="border-b border-white/[0.06] bg-white/[0.02]">
               <tr>
-                <th className="th">RUC / Cédula</th>
+                <th className="th">Código / RUC</th>
                 <th className="th">Razón social</th>
                 <th className="th">Ubicación</th>
                 <th className="th">Contacto</th>
@@ -103,7 +104,14 @@ export function ClientsPage() {
             <tbody className="divide-y divide-white/[0.04]">
               {data.items.map((c) => (
                 <tr key={c._id} className="transition hover:bg-white/[0.02]">
-                  <td className="td font-mono text-xs">{c.rucOrCedula}</td>
+                  <td className="td">
+                    {c.externalId && (
+                      <span className="mr-2 rounded border border-cyan-500/30 bg-cyan-500/10 px-1.5 py-0.5 font-mono text-[10px] font-medium text-cyan-300">
+                        {c.externalId}
+                      </span>
+                    )}
+                    <span className="font-mono text-xs text-slate-400">{c.rucOrCedula}</span>
+                  </td>
                   <td className="td">
                     <Link to={`/clients/${c._id}`} className="font-medium text-white hover:text-cyan-300">
                       {c.businessName}
@@ -222,6 +230,11 @@ function ClientModal({
           <input className="input font-mono" value={form.rucOrCedula ?? ""} onChange={set("rucOrCedula")} placeholder="1792145876001" required />
         </div>
         <div>
+          <label className="label">Código de negocio (tu app)</label>
+          <input className="input font-mono uppercase" value={form.externalId ?? ""} onChange={set("externalId")} placeholder="NEG-1042" maxLength={60} />
+          <p className="mt-1 text-[11px] text-slate-600">ID que usa tu aplicación (ISP). Aceptado en la API para acceso/suspensión.</p>
+        </div>
+        <div>
           <label className="label">Nombre comercial</label>
           <input className="input" value={form.tradeName ?? ""} onChange={set("tradeName")} placeholder="Andes" />
         </div>
@@ -309,6 +322,7 @@ export function ClientDetailPage() {
           <h2 className="mb-4 text-sm font-semibold uppercase tracking-wider text-slate-400">Datos fiscales</h2>
           <dl className="space-y-3 text-sm">
             <Row label="Razón social" value={client.tradeName ? `${client.businessName} (${client.tradeName})` : client.businessName} />
+            {client.externalId && <Row label="Código de negocio" value={client.externalId} />}
             <Row label="Dirección" value={client.address} />
             <Row label="Código postal" value={client.postalCode} />
             <Row label="Ciudad" value={client.city ?? "—"} />

@@ -118,12 +118,22 @@ applicationsRouter.get(
       logActivityFeed(String(app._id)),
     ]);
 
+    // Negocios (businesses) of THIS application with their codes + plan info —
+    // the panel view of what the integrations API exposes as /businesses.
+    const businesses = await Subscription.find({ applicationId: app._id })
+      .populate("clientId", "businessName rucOrCedula externalId email status")
+      .populate("planId", "name code price currency billingCycle graceDays")
+      .sort({ createdAt: -1 })
+      .limit(100)
+      .lean();
+
     const [detailed] = await withStats([app as unknown as Record<string, unknown>]);
     res.json({
       application: { ...detailed, apiKeyPrefix: app.apiKeyPrefix },
       plans,
       subscriptionBreakdown: subs,
       recentEvents,
+      businesses,
     });
   })
 );

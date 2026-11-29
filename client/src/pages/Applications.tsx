@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { Link, useParams } from "react-router-dom";
 import { api, HttpError } from "../lib/api";
-import { fmtDateTime, money, timeAgo } from "../lib/format";
+import { fmtDate, fmtDateTime, money, timeAgo } from "../lib/format";
 import type { Application, AppHealth, Plan } from "../types";
 import { Badge, HealthDot, Modal, Spinner, StatusBadge, StatCard } from "../components/ui";
 
@@ -197,6 +197,15 @@ export function ApplicationDetailPage() {
     plans: Plan[];
     subscriptionBreakdown: Array<{ _id: string; count: number }>;
     recentEvents: Array<{ _id: string; type: string; message?: string; createdAt: string }>;
+    businesses: Array<{
+      _id: string;
+      clientId: { _id: string; businessName: string; rucOrCedula: string; externalId?: string; email?: string; status: string };
+      planId: { _id: string; name: string; code: string; price: number; currency: string; billingCycle: string; graceDays: number };
+      status: string;
+      nextInvoiceDate: string;
+      billingDay: number;
+      suspendReason?: string;
+    }>;
   } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
@@ -214,7 +223,7 @@ export function ApplicationDetailPage() {
   if (error) return <div className="card border-rose-500/30 p-4 text-sm text-rose-300">{error}</div>;
   if (!data) return <Spinner />;
 
-  const { application: app, plans, subscriptionBreakdown, recentEvents } = data;
+  const { application: app, plans, subscriptionBreakdown, recentEvents, businesses } = data;
   const totalSubs = subscriptionBreakdown.reduce((a, r) => a + r.count, 0);
 
   const saveWebhook = async (webhookUrl: string) => {
@@ -323,6 +332,80 @@ SAS_PLATFORM_URL=http://localhost:4000`}</pre>
               ))}
               {plans.length === 0 && (
                 <tr><td colSpan={4} className="td py-6 text-center text-slate-600">Sin planes aún.</td></tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      {/* Negocios de esta aplicación — el espejo del panel de GET /integrations/businesses */}
+      <div className="card overflow-hidden">
+        <div className="flex items-center justify-between border-b border-white/[0.06] px-5 py-4">
+          <div>
+            <h2 className="text-sm font-semibold text-white">Negocios suscritos</h2>
+            <p className="text-xs text-slate-500">
+              Los IDs que tu aplicación usa para consultar acceso y suspender (
+              <code className="font-mono text-cyan-400">GET /integrations/businesses</code>)
+            </p>
+          </div>
+          <Badge color="cyan">{businesses.length} negocios</Badge>
+        </div>
+        <div className="overflow-x-auto">
+          <table className="w-full">
+            <thead className="bg-white/[0.02]">
+              <tr>
+                <th className="th">Código (tu ID)</th>
+                <th className="th">Negocio</th>
+                <th className="th">RUC / Cédula</th>
+                <th className="th">Plan</th>
+                <th className="th text-right">Precio</th>
+                <th className="th">Próx. factura</th>
+                <th className="th">Estado</th>
+                <th className="th">Acceso</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-white/[0.04]">
+              {businesses.map((b) => (
+                <tr key={b._id} className="transition hover:bg-white/[0.02]">
+                  <td className="td">
+                    {b.clientId?.externalId ? (
+                      <span className="rounded border border-cyan-500/30 bg-cyan-500/10 px-2 py-0.5 font-mono text-xs font-medium text-cyan-300">
+                        {b.clientId.externalId}
+                      </span>
+                    ) : (
+                      <span className="text-xs text-slate-600">— sin código —</span>
+                    )}
+                  </td>
+                  <td className="td">
+                    <Link to={`/clients/${b.clientId?._id}`} className="font-medium text-white hover:text-cyan-300">
+                      {b.clientId?.businessName}
+                    </Link>
+                    {b.clientId?.email && <p className="text-[11px] text-slate-600">{b.clientId.email}</p>}
+                  </td>
+                  <td className="td font-mono text-xs text-slate-400">{b.clientId?.rucOrCedula}</td>
+                  <td className="td text-slate-300">
+                    {b.planId?.name}
+                    <p className="font-mono text-[10px] text-slate-600">{b.planId?.code}</p>
+                  </td>
+                  <td className="td text-right font-medium text-white">
+                    {money(b.planId?.price ?? 0, b.planId?.currency ?? "USD")}
+                  </td>
+                  <td className="td text-slate-400">{fmtDate(b.nextInvoiceDate)}</td>
+                  <td className="td"><StatusBadge status={b.status} /></td>
+                  <td className="td">
+                    {b.status === "active" && <Badge color="green">✓ Activo</Badge>}
+                    {b.status === "grace" && <Badge color="amber">⚠ Gracia</Badge>}
+                    {b.status === "suspended" && <Badge color="rose">✂ Cortado</Badge>}
+                    {b.status === "cancelled" && <Badge color="slate">Cancelado</Badge>}
+                  </td>
+                </tr>
+              ))}
+              {businesses.length === 0 && (
+                <tr>
+                  <td colSpan={8} className="td py-8 text-center text-slate-600">
+                    Sin negocios — crea un cliente y asócialo a un plan de esta aplicación.
+                  </td>
+                </tr>
               )}
             </tbody>
           </table>

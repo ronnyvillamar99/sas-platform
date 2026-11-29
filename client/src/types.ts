@@ -21,6 +21,7 @@ export interface Paged<T> {
 export interface Client {
   _id: string;
   rucOrCedula: string;
+  externalId?: string;
   businessName: string;
   tradeName?: string;
   email?: string;

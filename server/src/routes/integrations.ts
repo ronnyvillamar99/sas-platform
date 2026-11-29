@@ -18,11 +18,20 @@ import { dispatchWebhooks } from "../services/webhook";
 export const integrationsRouter = Router();
 integrationsRouter.use(integrationLimiter, requireApiKey);
 
-/** Resolves a client by id, RUC/CÉDULA or email — all three are accepted. */
+/**
+ * Resolves a client by ANY of the accepted identifiers:
+ * Mongo id, RUC/CÉDULA, email or `externalId` (your app's business code,
+ * e.g. the ISP "negocio" ID `NEG-1042`).
+ */
 async function resolveClient(identifier: string) {
   const rx = new RegExp(`^${identifier.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "i");
   return Client.findOne({
-    $or: [{ _id: /^[0-9a-fA-F]{24}$/.test(identifier) ? identifier : undefined }, { rucOrCedula: rx }, { email: rx }],
+    $or: [
+      { _id: /^[0-9a-fA-F]{24}$/.test(identifier) ? identifier : undefined },
+      { rucOrCedula: rx },
+      { email: rx },
+      { externalId: rx },
+    ],
   }).lean<Record<string, unknown> & { _id: unknown; status: string }>();
 }
 
@@ -87,6 +96,7 @@ integrationsRouter.get(
       const access = accessFor(s as unknown as SubscriptionDoc);
       return {
         id: String(client._id),
+        externalId: client.externalId ?? null,
         businessName: client.businessName,
         rucOrCedula: client.rucOrCedula,
         email: client.email,
@@ -108,10 +118,141 @@ integrationsRouter.get(
         (r) =>
           rx.test(String(r.businessName)) ||
           rx.test(String(r.rucOrCedula)) ||
+          rx.test(String(r.email ?? "")) ||
+          rx.test(String(r.externalId ?? ""))
+      );
+    }
+    res.json({ items: rows, total: rows.length });
+  })
+);
+
+/**
+ * GET /api/v1/integrations/businesses?search=&status=
+ *
+ * The "give me MY businesses (negocios) with their IDs" call for connected
+ * applications: one row per business subscribed to THIS application, with the
+ * code your app uses (`externalId`), the subscription id (for suspend/resume),
+ * plan info and the current access decision.
+ */
+integrationsRouter.get(
+  "/businesses",
+  asyncHandler(async (req, res) => {
+    const search = typeof req.query.search === "string" ? req.query.search : undefined;
+    const status =
+      typeof req.query.status === "string" && req.query.status
+        ? req.query.status
+        : undefined;
+
+    const subFilter: Record<string, unknown> = { applicationId: req.applicationId };
+    if (status) subFilter.status = status;
+
+    const subs = await Subscription.find(subFilter)
+      .populate("clientId")
+      .populate("planId", "name code price currency billingCycle graceDays")
+      .sort({ createdAt: -1 })
+      .lean();
+
+    let rows = subs.map((s) => {
+      const client = s.clientId as unknown as Record<string, unknown>;
+      const plan = s.planId as unknown as Record<string, unknown>;
+      const access = accessFor(s as unknown as SubscriptionDoc);
+      return {
+        businessId: client.externalId ?? null, // ← your app's code (the one you suspend by)
+        clientId: String(client._id), // ← SAS internal id
+        subscriptionId: String(s._id), // ← direct target for suspend/resume
+        businessName: client.businessName,
+        rucOrCedula: client.rucOrCedula,
+        email: client.email ?? null,
+        address: client.address ?? null,
+        postalCode: client.postalCode ?? null,
+        city: client.city ?? null,
+        clientStatus: client.status,
+        plan: plan?.name ?? null,
+        planCode: plan?.code ?? null,
+        price: plan?.price ?? null,
+        currency: plan?.currency ?? null,
+        billingCycle: plan?.billingCycle ?? null,
+        graceDays: plan?.graceDays ?? null,
+        subscriptionStatus: s.status,
+        nextInvoiceDate: s.nextInvoiceDate,
+        startDate: s.startDate,
+        billingDay: s.billingDay,
+        access: access.allowed,
+        accessReason: access.reason,
+      };
+    });
+
+    if (search) {
+      const rx = new RegExp(search.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
+      rows = rows.filter(
+        (r) =>
+          rx.test(String(r.businessId ?? "")) ||
+          rx.test(String(r.businessName)) ||
+          rx.test(String(r.rucOrCedula)) ||
           rx.test(String(r.email ?? ""))
       );
     }
     res.json({ items: rows, total: rows.length });
+  })
+);
+
+/**
+ * GET /api/v1/integrations/businesses/:identifier — full profile of ONE
+ * business (by business code, RUC, email or SAS id): identity + plan +
+ * subscription status + recent invoices. This is the "info of the business
+ * associated to this account" call.
+ */
+integrationsRouter.get(
+  "/businesses/:identifier",
+  asyncHandler(async (req, res) => {
+    const client = await resolveClient(req.params.identifier);
+    if (!client) {
+      res.status(404).json({
+        error: { code: "business_not_found", message: `No business matches "${req.params.identifier}"` },
+      });
+      return;
+    }
+
+    const [subscriptions, invoices] = await Promise.all([
+      Subscription.find({ clientId: client._id, applicationId: req.applicationId })
+        .populate("planId", "name code price currency billingCycle graceDays trialDays features")
+        .sort({ createdAt: -1 })
+        .lean(),
+      Invoice.find({ clientId: client._id, applicationId: req.applicationId })
+        .sort({ issueDate: -1 })
+        .limit(10)
+        .select("number issueDate dueDate total currency status planName")
+        .lean(),
+    ]);
+
+    res.json({
+      business: {
+        businessId: client.externalId ?? null,
+        clientId: String(client._id),
+        businessName: client.businessName,
+        tradeName: client.tradeName ?? null,
+        rucOrCedula: client.rucOrCedula,
+        email: client.email ?? null,
+        phone: client.phone ?? null,
+        address: client.address,
+        postalCode: client.postalCode,
+        city: client.city ?? null,
+        country: client.country ?? null,
+        status: client.status,
+      },
+      subscriptions: subscriptions.map((s) => ({
+        subscriptionId: String(s._id),
+        plan: (s.planId as unknown as Record<string, unknown>)?.name,
+        planCode: (s.planId as unknown as Record<string, unknown>)?.code,
+        price: (s.planId as unknown as Record<string, unknown>)?.price,
+        currency: (s.planId as unknown as Record<string, unknown>)?.currency,
+        status: s.status,
+        startDate: s.startDate,
+        nextInvoiceDate: s.nextInvoiceDate,
+        access: accessFor(s as unknown as SubscriptionDoc),
+      })),
+      invoices,
+    });
   })
 );
 
@@ -245,7 +386,7 @@ const suspendSchema = z.object({
 });
 
 async function findSubscription(applicationId: string, body: z.infer<typeof suspendSchema>) {
-  if (body.subscriptionId) {
+  if (body.subscriptionId && /^[0-9a-fA-F]{24}$/.test(body.subscriptionId)) {
     const sub = await Subscription.findOne({
       _id: body.subscriptionId,
       applicationId,
@@ -265,35 +406,87 @@ async function findSubscription(applicationId: string, body: z.infer<typeof susp
   throw AppError.notFound("Subscription not found for this application");
 }
 
+/** Shared suspend flow (used by subscription-id and business-code routes). */
+async function suspendSubscription(
+  applicationId: string,
+  target: { subscriptionId?: string; identifier?: string },
+  reason: string | undefined,
+  source: "dashboard" | "app"
+) {
+  const sub = await findSubscription(applicationId, target);
+  if (sub.status === "suspended") throw AppError.conflict("Already suspended");
+
+  sub.status = "suspended";
+  sub.suspendedAt = new Date();
+  sub.suspendReason = reason ?? "Requested by application";
+  await sub.save();
+
+  await logActivity({
+    type: "subscription.suspended",
+    applicationId,
+    clientId: sub.clientId,
+    message:
+      source === "app"
+        ? `Cut requested by application: ${reason ?? "no reason given"}`
+        : `Subscription suspended${reason ? ` — ${reason}` : ""}`,
+    metadata: { subscriptionId: String(sub._id) },
+  });
+  await dispatchWebhooks(sub.applicationId, "subscription.suspended", {
+    subscriptionId: String(sub._id),
+    clientId: String(sub.clientId),
+    reason: reason ?? (source === "app" ? "requested_by_app" : "manual"),
+  });
+
+  return sub;
+}
+
+/** Shared resume flow. */
+async function resumeSubscription(
+  applicationId: string,
+  target: { subscriptionId?: string; identifier?: string },
+  source: "dashboard" | "app"
+) {
+  const sub = await findSubscription(applicationId, target);
+  if (sub.status === "active") throw AppError.conflict("Already active");
+  if (sub.status === "cancelled") throw AppError.conflict("Cancelled subscriptions cannot be resumed");
+
+  sub.status = "active";
+  sub.suspendedAt = undefined;
+  sub.suspendReason = undefined;
+  if (sub.nextInvoiceDate < new Date()) {
+    const now = new Date();
+    const next = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1));
+    next.setUTCDate(Math.min(sub.billingDay, 28));
+    sub.nextInvoiceDate = next;
+  }
+  await sub.save();
+
+  await logActivity({
+    type: "subscription.resumed",
+    applicationId,
+    clientId: sub.clientId,
+    message: source === "app" ? "Resumed by application" : "Subscription resumed",
+    metadata: { subscriptionId: String(sub._id) },
+  });
+  await dispatchWebhooks(sub.applicationId, "subscription.resumed", {
+    subscriptionId: String(sub._id),
+    clientId: String(sub.clientId),
+  });
+
+  return sub;
+}
+
 /** POST /api/v1/integrations/subscriptions/:id/suspend — the "cut" call. */
 integrationsRouter.post(
   "/subscriptions/:id/suspend",
   validate(suspendSchema),
   asyncHandler(async (req, res) => {
-    const sub = await findSubscription(req.applicationId!, {
-      ...req.body,
-      subscriptionId: req.params.id,
-    });
-    if (sub.status === "suspended") throw AppError.conflict("Already suspended");
-
-    sub.status = "suspended";
-    sub.suspendedAt = new Date();
-    sub.suspendReason = req.body.reason ?? "Requested by application";
-    await sub.save();
-
-    await logActivity({
-      type: "subscription.suspended",
-      applicationId: req.applicationId,
-      clientId: sub.clientId,
-      message: `Cut requested by application: ${req.body.reason ?? "no reason given"}`,
-      metadata: { subscriptionId: String(sub._id) },
-    });
-    await dispatchWebhooks(sub.applicationId, "subscription.suspended", {
-      subscriptionId: String(sub._id),
-      clientId: String(sub.clientId),
-      reason: req.body.reason ?? "requested_by_app",
-    });
-
+    const sub = await suspendSubscription(
+      req.applicationId!,
+      { subscriptionId: req.params.id },
+      req.body.reason,
+      "app"
+    );
     res.json({ ok: true, subscription: { id: String(sub._id), status: sub.status } });
   })
 );
@@ -302,33 +495,58 @@ integrationsRouter.post(
 integrationsRouter.post(
   "/subscriptions/:id/resume",
   asyncHandler(async (req, res) => {
-    const sub = await findSubscription(req.applicationId!, { subscriptionId: req.params.id });
-    if (sub.status === "active") throw AppError.conflict("Already active");
-
-    sub.status = "active";
-    sub.suspendedAt = undefined;
-    sub.suspendReason = undefined;
-    if (sub.nextInvoiceDate < new Date()) {
-      const now = new Date();
-      const next = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1));
-      next.setUTCDate(Math.min(sub.billingDay, 28));
-      sub.nextInvoiceDate = next;
-    }
-    await sub.save();
-
-    await logActivity({
-      type: "subscription.resumed",
-      applicationId: req.applicationId,
-      clientId: sub.clientId,
-      message: "Resumed by application",
-      metadata: { subscriptionId: String(sub._id) },
-    });
-    await dispatchWebhooks(sub.applicationId, "subscription.resumed", {
-      subscriptionId: String(sub._id),
-      clientId: String(sub.clientId),
-    });
-
+    const sub = await resumeSubscription(req.applicationId!, { subscriptionId: req.params.id }, "app");
     res.json({ ok: true, subscription: { id: String(sub._id), status: sub.status } });
+  })
+);
+
+/**
+ * POST /api/v1/integrations/businesses/:identifier/suspend — cut service by
+ * YOUR business code (e.g. `NEG-1042`), RUC, email or SAS client id.
+ * Body: `{ reason? }`
+ */
+integrationsRouter.post(
+  "/businesses/:identifier/suspend",
+  validate(z.object({ reason: z.string().trim().max(500).optional() })),
+  asyncHandler(async (req, res) => {
+    const sub = await suspendSubscription(
+      req.applicationId!,
+      { identifier: req.params.identifier },
+      req.body.reason,
+      "app"
+    );
+    const client = await Client.findById(sub.clientId).select("externalId businessName").lean();
+    res.json({
+      ok: true,
+      business: {
+        businessId: client?.externalId ?? null,
+        name: client?.businessName ?? null,
+        clientId: String(sub.clientId),
+      },
+      subscription: { id: String(sub._id), status: sub.status },
+    });
+  })
+);
+
+/** POST /api/v1/integrations/businesses/:identifier/resume */
+integrationsRouter.post(
+  "/businesses/:identifier/resume",
+  asyncHandler(async (req, res) => {
+    const sub = await resumeSubscription(
+      req.applicationId!,
+      { identifier: req.params.identifier },
+      "app"
+    );
+    const client = await Client.findById(sub.clientId).select("externalId businessName").lean();
+    res.json({
+      ok: true,
+      business: {
+        businessId: client?.externalId ?? null,
+        name: client?.businessName ?? null,
+        clientId: String(sub.clientId),
+      },
+      subscription: { id: String(sub._id), status: sub.status },
+    });
   })
 );
 
