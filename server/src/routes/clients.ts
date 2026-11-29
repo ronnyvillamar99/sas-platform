@@ -22,16 +22,19 @@ const clientSchema = z.object({
     .string()
     .trim()
     .min(2)
-    .max(60)
-    .regex(/^[A-Za-z0-9._-]+$/, "Your app's business code: letters, digits, dot, dash or underscore")
+    .max(128, "Business code must be at most 128 characters (UUIDs fit)")
+    .regex(
+      /^[A-Za-z0-9._:@-]+$/,
+      "Letters, digits, dot, underscore, colon, @ or dash — UUID/ULID/prefixed ids are valid"
+    )
     .optional()
     .or(z.literal("")),
   businessName: z.string().trim().min(2).max(200),
   tradeName: z.string().trim().max(200).optional().or(z.literal("")),
   email: z.string().trim().email().max(200).optional().or(z.literal("")),
   phone: z.string().trim().max(40).optional().or(z.literal("")),
-  address: z.string().trim().min(3).max(300),
-  postalCode: z.string().trim().min(1).max(20),
+  address: z.string().trim().max(300).optional().or(z.literal("")),
+  postalCode: z.string().trim().max(20).optional().or(z.literal("")),
   city: z.string().trim().max(100).optional().or(z.literal("")),
   country: z.string().trim().max(100).optional().or(z.literal("")),
   notes: z.string().trim().max(2000).optional().or(z.literal("")),

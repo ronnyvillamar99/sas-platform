@@ -8,7 +8,8 @@ export type WebhookEvent =
   | "invoice.overdue"
   | "subscription.suspended"
   | "subscription.resumed"
-  | "subscription.cancelled";
+  | "subscription.cancelled"
+  | "businesses.sync_requested";
 
 export interface WebhookResult {
   event: WebhookEvent;

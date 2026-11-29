@@ -10,6 +10,7 @@ import { requireAuth } from "../middleware/auth";
 import { asyncHandler, validate } from "../middleware/validate";
 import { AppError } from "../utils/errors";
 import { generateApiKey } from "../utils/apiKey";
+import { dispatchWebhooks } from "../services/webhook";
 
 export const applicationsRouter = Router();
 applicationsRouter.use(requireAuth);
@@ -230,6 +231,34 @@ applicationsRouter.delete(
     if (!app) throw AppError.notFound("Application not found");
     await Plan.deleteMany({ applicationId: req.params.id });
     res.json({ ok: true });
+  })
+);
+
+/** POST /api/v1/applications/:id/request-sync — asks the app (via webhook) to push its business list. */
+applicationsRouter.post(
+  "/:id/request-sync",
+  asyncHandler(async (req, res) => {
+    const app = await Application.findById(req.params.id);
+    if (!app) throw AppError.notFound("Application not found");
+    if (!app.webhookUrl) {
+      throw AppError.conflict(
+        "Application has no webhookUrl configured — set it first so the sync request can be delivered"
+      );
+    }
+    const results = await dispatchWebhooks(app._id as never, "businesses.sync_requested", {
+      syncUrl: "/api/v1/integrations/businesses/sync",
+      requestedAt: new Date().toISOString(),
+      requestedBy: req.user?.email ?? "dashboard",
+    });
+    const delivered = results.some((r) => r.delivered);
+    res.json({
+      ok: delivered,
+      delivered,
+      attempts: results,
+      hint: delivered
+        ? "Your app should answer by POSTing its business list to /integrations/businesses/sync"
+        : "Webhook delivery failed — check your app's endpoint and webhook secret",
+    });
   })
 );
 

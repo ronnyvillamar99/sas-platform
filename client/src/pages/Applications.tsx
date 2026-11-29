@@ -210,6 +210,24 @@ export function ApplicationDetailPage() {
   const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
   const [keyModal, setKeyModal] = useState<string | null>(null);
+  const [syncState, setSyncState] = useState<"idle" | "busy" | "ok" | "err">("idle");
+  const [syncMsg, setSyncMsg] = useState<string | null>(null);
+
+  const requestSync = async () => {
+    setSyncState("busy");
+    setSyncMsg(null);
+    try {
+      const r = await api.post<{ delivered: boolean; hint: string }>(
+        `/applications/${id}/request-sync`
+      );
+      setSyncState(r.delivered ? "ok" : "err");
+      setSyncMsg(r.hint);
+      if (r.delivered) setTimeout(() => setSyncState("idle"), 4000);
+    } catch (err) {
+      setSyncState("err");
+      setSyncMsg(err instanceof HttpError ? err.message : "Error");
+    }
+  };
 
   const load = useCallback(() => {
     api
@@ -288,8 +306,27 @@ export function ApplicationDetailPage() {
               <label className="label">Webhook URL</label>
               <WebhookForm initial={app.webhookUrl ?? ""} onSave={saveWebhook} saved={saved} />
               <p className="mt-1.5 text-[11px] text-slate-600">
-                Eventos: subscription.suspended / resumed / cancelled · invoice.created / paid / overdue.
-                Firmados con HMAC-SHA256 en <code className="font-mono">X-SAS-Signature</code>.
+                Eventos: subscription.suspended / resumed / cancelled · invoice.created / paid / overdue ·
+                <b> businesses.sync_requested</b>. Firmados con HMAC-SHA256 en{" "}
+                <code className="font-mono">X-SAS-Signature</code>.
+              </p>
+              <button
+                className="btn-ghost mt-2 px-3 py-1.5 text-xs"
+                disabled={syncState === "busy"}
+                onClick={() => void requestSync()}
+              >
+                {syncState === "busy"
+                  ? "Enviando…"
+                  : syncState === "ok"
+                    ? "✓ Solicitud enviada"
+                    : syncState === "err"
+                      ? "✗ Reintentar"
+                      : "🔄 Solicitar sincronización de negocios"}
+              </button>
+              {syncMsg && <p className="mt-1.5 text-[11px] text-slate-500">{syncMsg}</p>}
+              <p className="mt-1 text-[11px] text-slate-600">
+                Dispara <code className="font-mono">businesses.sync_requested</code> en tu app; la
+                respuesta debe ser un <code className="font-mono">POST /integrations/businesses/sync</code> con tu lista.
               </p>
             </div>
             <div className="rounded-lg border border-white/[0.06] bg-base-950/60 p-4">

@@ -1,4 +1,5 @@
 import { Router } from "express";
+import { Types } from "mongoose";
 import { z } from "zod";
 import { Application, deriveHealth } from "../models/Application";
 import { Client } from "../models/Client";
@@ -127,6 +128,269 @@ integrationsRouter.get(
 );
 
 /**
+ * POST /api/v1/integrations/businesses/sync — bulk registration of YOUR
+ * business list (upsert keyed by `externalId`, your UUID/ULID/code).
+ *
+ * Body:
+ * ```jsonc
+ * {
+ *   "prune": false,          // optional: mark synced-but-absent businesses inactive
+ *   "businesses": [{
+ *     "externalId": "550e8400-e29b-41d4-a716-446655440000", // required (≤128)
+ *     "businessName": "Comercial Andes S.A.",               // required
+ *     "rucOrCedula": "1792145876001",                        // required, unique
+ *     "email": "...", "phone": "...", "address": "...", "postalCode": "...",
+ *     "city": "...", "country": "...", "tradeName": "...", "notes": "...",
+ *     "status": "active"                                    // active | inactive
+ *   }]
+ * }
+ * ```
+ *
+ * Partial success semantics: HTTP 200 with per-row `errors[]`; valid rows are
+ * always applied. Max 1000 rows per call (chunk larger lists).
+ */
+const syncRowSchema = z.object({
+  externalId: z
+    .string()
+    .trim()
+    .min(2, "externalId is required")
+    .max(128, "externalId must be at most 128 characters (UUIDs fit)")
+    .regex(/^[A-Za-z0-9._:@-]+$/, "UUID/ULID/prefixed ids only: letters, digits, . _ : @ -"),
+  businessName: z.string().trim().min(2).max(200),
+  rucOrCedula: z
+    .string()
+    .trim()
+    .min(8)
+    .max(13)
+    .regex(/^[0-9A-Za-z-]+$/, "Only digits, letters and dashes allowed"),
+  tradeName: z.string().trim().max(200).optional(),
+  email: z.string().trim().email().max(200).optional().or(z.literal("")),
+  phone: z.string().trim().max(40).optional().or(z.literal("")),
+  address: z.string().trim().max(300).optional().or(z.literal("")),
+  postalCode: z.string().trim().max(20).optional().or(z.literal("")),
+  city: z.string().trim().max(100).optional().or(z.literal("")),
+  country: z.string().trim().max(100).optional().or(z.literal("")),
+  notes: z.string().trim().max(2000).optional().or(z.literal("")),
+  status: z.enum(["active", "inactive"]).optional(),
+});
+
+const syncSchema = z.object({
+  businesses: z.array(z.unknown()).min(1).max(1000, "Send at most 1000 businesses per call"),
+  prune: z.boolean().optional().default(false),
+});
+
+const SYNCABLE_FIELDS = [
+  "businessName",
+  "tradeName",
+  "rucOrCedula",
+  "email",
+  "phone",
+  "address",
+  "postalCode",
+  "city",
+  "country",
+  "notes",
+  "status",
+] as const;
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+integrationsRouter.post(
+  "/businesses/sync",
+  validate(syncSchema),
+  asyncHandler(async (req, res) => {
+    const applicationId = req.applicationId!;
+    const { businesses: rawRows, prune } = req.body as {
+      businesses: unknown[];
+      prune: boolean;
+    };
+
+    interface SyncError {
+      index: number;
+      externalId?: string;
+      message: string;
+    }
+    const errors: SyncError[] = [];
+    const valid: Array<{ row: z.infer<typeof syncRowSchema>; index: number }> = [];
+    const seenExt = new Set<string>();
+    const seenRuc = new Set<string>();
+
+    // 1) Validate row-by-row so one bad row never blocks the batch.
+    rawRows.forEach((row, index) => {
+      const parsed = syncRowSchema.safeParse(row);
+      if (!parsed.success) {
+        const ext =
+          typeof (row as { externalId?: unknown })?.externalId === "string"
+            ? String((row as { externalId: string }).externalId)
+            : undefined;
+        errors.push({
+          index,
+          externalId: ext,
+          message: parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; "),
+        });
+        return;
+      }
+      const extKey = parsed.data.externalId.toLowerCase();
+      const rucKey = parsed.data.rucOrCedula.toUpperCase();
+      if (seenExt.has(extKey)) {
+        errors.push({ index, externalId: parsed.data.externalId, message: "duplicate externalId in payload" });
+        return;
+      }
+      if (seenRuc.has(rucKey)) {
+        errors.push({ index, externalId: parsed.data.externalId, message: "duplicate rucOrCedula in payload" });
+        return;
+      }
+      seenExt.add(extKey);
+      seenRuc.add(rucKey);
+      valid.push({ row: parsed.data, index });
+    });
+
+    // 2) Load candidates: match by externalId (case-insensitive) OR by RUC.
+    const extRegexes = valid.map((v) => new RegExp(`^${escapeRegExp(v.row.externalId)}$`, "i"));
+    const rucs = [...seenRuc];
+    const existing =
+      valid.length === 0
+        ? []
+        : await Client.find({
+            $or: [{ externalId: { $in: extRegexes } }, { rucOrCedula: { $in: rucs } }],
+          }).lean();
+
+    const byExt = new Map<string, Record<string, unknown>>();
+    const byRuc = new Map<string, Record<string, unknown>>();
+    for (const doc of existing) {
+      if (doc.externalId) byExt.set(String(doc.externalId).toLowerCase(), doc);
+      byRuc.set(String(doc.rucOrCedula).toUpperCase(), doc);
+    }
+
+    // 3) Classify each row → update / adopt / create / error.
+    const updates: Array<{ filter: Record<string, unknown>; set: Record<string, unknown> }> = [];
+    const creates: Record<string, unknown>[] = [];
+    const payloadExternalIds = valid.map((v) => v.row.externalId.toLowerCase());
+    let created = 0;
+    let updated = 0;
+
+    for (const { row, index } of valid) {
+      const extKey = row.externalId.toLowerCase();
+      const rucKey = row.rucOrCedula.toUpperCase();
+      const fields: Record<string, unknown> = {};
+      for (const f of SYNCABLE_FIELDS) {
+        if (row[f] !== undefined && row[f] !== "") fields[f] = row[f];
+      }
+
+      const hitExt = byExt.get(extKey);
+      const hitRuc = byRuc.get(rucKey);
+
+      if (hitExt) {
+        updates.push({ filter: { _id: hitExt._id }, set: fields });
+        updated += 1;
+      } else if (hitRuc && !hitRuc.externalId) {
+        // RUC exists on a client created from the panel without a code yet → adopt it.
+        updates.push({
+          filter: { _id: hitRuc._id },
+          set: { ...fields, externalId: row.externalId },
+        });
+        updated += 1;
+      } else if (hitRuc) {
+        errors.push({
+          index,
+          externalId: row.externalId,
+          message: `RUC ${row.rucOrCedula} is already linked to business code "${String(hitRuc.externalId)}"`,
+        });
+      } else {
+        creates.push({
+          ...fields,
+          externalId: row.externalId,
+          rucOrCedula: row.rucOrCedula,
+          status: fields.status ?? "active",
+          syncedApps: [applicationId],
+        });
+        created += 1;
+      }
+    }
+
+    // 4) Apply in two bulk operations.
+    if (updates.length > 0) {
+      const appOid = new Types.ObjectId(applicationId);
+      await Client.bulkWrite(
+        updates.map((u) => ({
+          updateOne: {
+            filter: u.filter,
+            update: { $set: u.set, $addToSet: { syncedApps: appOid } },
+          },
+        })),
+        { ordered: false }
+      );
+    }
+    if (creates.length > 0) {
+      try {
+        await Client.insertMany(creates, { ordered: false });
+      } catch (err) {
+        const writeErrors = (err as { writeErrors?: Array<{ index: number; errmsg: string }> })
+          .writeErrors;
+        if (writeErrors?.length) {
+          for (const we of writeErrors) {
+            const row = creates[we.index];
+            errors.push({
+              index: we.index,
+              externalId: row ? String(row.externalId) : undefined,
+              message: we.errmsg.includes("duplicate")
+                ? "rucOrCedula already exists for another client"
+                : we.errmsg,
+            });
+          }
+        } else {
+          throw err;
+        }
+      }
+    }
+
+    // 5) Optional prune: businesses synced by THIS app that vanished from the
+    //    payload and have no active subscription become `inactive` (never deleted).
+    let pruned = 0;
+    if (prune) {
+      const candidates = await Client.find({
+        syncedApps: applicationId,
+        status: "active",
+      })
+        .select("externalId rucOrCedula")
+        .lean();
+      const incoming = new Set(payloadExternalIds);
+      const missing = candidates.filter(
+        (c) => c.externalId && !incoming.has(String(c.externalId).toLowerCase())
+      );
+      if (missing.length > 0) {
+        const missingIds = missing.map((m) => m._id);
+        const protectedCount = await Subscription.countDocuments({
+          clientId: { $in: missingIds },
+          applicationId,
+          status: { $in: ["active", "grace"] },
+        });
+        if (protectedCount === 0) {
+          const upd = await Client.updateMany(
+            { _id: { $in: missingIds } },
+            { $set: { status: "inactive" } }
+          );
+          pruned = upd.modifiedCount;
+        }
+      }
+    }
+
+    res.json({
+      ok: true,
+      received: rawRows.length,
+      valid: valid.length,
+      created,
+      updated,
+      pruned,
+      errors: errors.slice(0, 100),
+      totalErrors: errors.length,
+    });
+  })
+);
+
+/**
  * GET /api/v1/integrations/businesses?search=&status=
  *
  * The "give me MY businesses (negocios) with their IDs" call for connected
@@ -152,7 +416,7 @@ integrationsRouter.get(
       .sort({ createdAt: -1 })
       .lean();
 
-    let rows = subs.map((s) => {
+    const rows: Array<Record<string, unknown>> = subs.map((s) => {
       const client = s.clientId as unknown as Record<string, unknown>;
       const plan = s.planId as unknown as Record<string, unknown>;
       const access = accessFor(s as unknown as SubscriptionDoc);
@@ -179,12 +443,57 @@ integrationsRouter.get(
         billingDay: s.billingDay,
         access: access.allowed,
         accessReason: access.reason,
+        subscribed: true,
       };
     });
 
+    // Businesses registered by THIS application via /businesses/sync that have
+    // no subscription yet: visible with their id, but not billable/suspendable.
+    if (!status) {
+      const subscribedIds = new Set(rows.map((r) => String(r.clientId)));
+      const syncedOnly = await Client.find({
+        syncedApps: req.applicationId,
+        status: { $ne: "archived" },
+      })
+        .select("externalId businessName rucOrCedula email address postalCode city status")
+        .sort({ businessName: 1 })
+        .lean();
+
+      for (const c of syncedOnly) {
+        if (subscribedIds.has(String(c._id))) continue;
+        rows.push({
+          businessId: (c as { externalId?: string }).externalId ?? null,
+          clientId: String(c._id),
+          subscriptionId: null,
+          businessName: c.businessName,
+          rucOrCedula: c.rucOrCedula,
+          email: c.email ?? null,
+          address: c.address ?? null,
+          postalCode: c.postalCode ?? null,
+          city: c.city ?? null,
+          clientStatus: c.status,
+          plan: null,
+          planCode: null,
+          price: null,
+          currency: null,
+          billingCycle: null,
+          graceDays: null,
+          subscriptionStatus: "none",
+          nextInvoiceDate: null,
+          startDate: null,
+          billingDay: null,
+          access: false,
+          accessReason: "no_subscription",
+          subscribed: false,
+        });
+      }
+    }
+
+    let filtered = rows;
+
     if (search) {
       const rx = new RegExp(search.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
-      rows = rows.filter(
+      filtered = filtered.filter(
         (r) =>
           rx.test(String(r.businessId ?? "")) ||
           rx.test(String(r.businessName)) ||
@@ -192,7 +501,7 @@ integrationsRouter.get(
           rx.test(String(r.email ?? ""))
       );
     }
-    res.json({ items: rows, total: rows.length });
+    res.json({ items: filtered, total: filtered.length });
   })
 );
 

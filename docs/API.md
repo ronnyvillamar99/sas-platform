@@ -40,10 +40,14 @@ Errors follow RFC7807-ish shape: `{ error: { code, message, details? } }` with p
 
 ## 2. Clients (JWT)
 
-Client fields: `externalId?` (**tu código de negocio**, ej. `NEG-1042` — único,
-aceptado en toda la API de integraciones), `rucOrCedula`, `businessName` (razón social), `tradeName?`, `email?`, `phone?`,
+Client fields: `externalId?` (**your application's business code** — typically
+your DB primary key: UUID (`550e8400-…`, ≤36 chars), ULID, prefixed id or a
+friendly code like `NEG-1042`; ≤128 chars of `[A-Za-z0-9._:@-]`, unique
+case-insensitively, accepted everywhere the API asks for an `identifier`),
+`rucOrCedula`, `businessName` (razón social), `tradeName?`, `email?`, `phone?`,
 `address`, `postalCode`, `city?`, `country?`, `notes?`,
-`status: "active" | "inactive" | "archived"`.
+`status: "active" | "inactive" | "archived"`, `syncedApps[]` (applications that
+registered this business via sync).
 
 | Method | Path | Notes |
 |---|---|---|
@@ -173,8 +177,9 @@ Used by connected applications through the **SAS Agent** (`sas-connect`) or dire
 | GET | `/integrations/plans` | – | `[{ id, name, code, price, currency, billingCycle, graceDays, status }]` |
 | GET | `/integrations/clients` | `?search=` | clients of this app: `[{ id, businessName, rucOrCedula, email, plan, subscriptionStatus, nextInvoiceDate, access }]` |
 | GET | `/integrations/clients/:identifier` | id, ruc or email | client + subscription + last invoices |
-| GET | `/integrations/businesses` | `?search=&status=` | **businesses (negocios) of this app**: `[{ businessId, clientId, subscriptionId, businessName, rucOrCedula, plan, price, currency, billingCycle, graceDays, subscriptionStatus, nextInvoiceDate, access, accessReason }]` |
+| GET | `/integrations/businesses` | `?search=&status=` | **businesses (negocios) of this app**: `[{ businessId, clientId, subscriptionId, businessName, rucOrCedula, plan, price, currency, billingCycle, graceDays, subscriptionStatus, nextInvoiceDate, access, accessReason, subscribed }]` — also includes synced-but-unsubscribed rows (`subscriptionStatus: "none"`, `subscribed: false`) |
 | GET | `/integrations/businesses/:identifier` | business code / ruc / email / id | full profile: business identity + subscriptions + last invoices |
+| POST | `/integrations/businesses/sync` | `{ businesses[], prune? }` | **bulk upsert of YOUR business list by `externalId`** → `{ received, valid, created, updated, pruned, errors[], totalErrors }` — partial success (HTTP 200, per-row `errors[]`), ≤1000 rows/call |
 | POST | `/integrations/access` | `{ identifier }` | `{ allowed, status, plan, reason, graceDays, daysUntilSuspension, nextInvoiceDate }` |
 | POST | `/integrations/businesses/:identifier/suspend` | `{ reason? }` | cut by **your business code** → `{ ok, business, subscription }` |
 | POST | `/integrations/businesses/:identifier/resume` | – | `{ ok, business, subscription }` |
@@ -184,7 +189,34 @@ Used by connected applications through the **SAS Agent** (`sas-connect`) or dire
 | POST | `/integrations/events` | `{ type, clientId?, message?, metadata? }` | `{ ok }` — stored in activity log |
 
 `identifier` accepts **client id**, **RUC/CÉDULA**, **email** or **`externalId`**
-(the connected application's own business code, e.g. `NEG-1042`).
+(the connected application's own business code). `externalId` accepts **UUIDs**
+(`550e8400-e29b-41d4-a716-446655440000`), ULIDs, prefixed ids (`org_01H…`) or
+friendly codes (`NEG-1042`): up to 128 chars of `[A-Za-z0-9._:@-]`, matched
+case-insensitively.
+
+### Sync payload (per row)
+
+| Field | Required | Notes |
+|---|---|---|
+| `externalId` | ✅ | your primary key, ≤128 chars |
+| `businessName` | ✅ | razón social |
+| `rucOrCedula` | ✅ | unique per client, 8–13 chars |
+| `tradeName`, `email`, `phone`, `address`, `postalCode`, `city`, `country`, `notes` | – | upserted when present |
+| `status` | – | `active` \| `inactive` |
+
+- **Idempotent**: re-sending the same list only updates (`created: 0, updated: N`).
+- **Adoption**: a RUC that already exists in the panel *without* a code gets the
+  incoming `externalId` linked to it; a RUC linked to a *different* code is
+  reported in `errors[]` (rows are never hijacked).
+- `prune: true` marks synced-but-absent businesses as `inactive` (never deletes;
+  businesses with active subscriptions are protected).
+
+### `POST /applications/:id/request-sync` (JWT, dashboard)
+
+Asks the app to push its list: dispatches webhook **`businesses.sync_requested`**
+to the app's `webhookUrl`. The app answers with
+`POST /integrations/businesses/sync`. Requires `webhookUrl` configured.
+Also exposed as a button in the application detail page.
 
 `access.allowed` is `true` only when a subscription for this app is `active` or `grace`
 and not past `dueDate + graceDays`.
@@ -199,12 +231,23 @@ The platform POSTs to the application's `webhookUrl` with:
 Content-Type: application/json
 X-SAS-Event: subscription.suspended | subscription.resumed | subscription.cancelled
              | invoice.created | invoice.paid | invoice.overdue
+             | businesses.sync_requested
 X-SAS-Timestamp: <unix seconds>
 X-SAS-Signature: sha256=<hex HMAC of `${timestamp}.${rawBody}` with webhookSecret>
 ```
 
 The receiver MUST verify the signature and reject payloads older than 300 s.
-Retries: 3 attempts (1 min, 5 min, 30 min) with exponential-ish backoff.
+Retries: 3 attempts (0, +1 min, +5 min).
+
+**`businesses.sync_requested`** — sent by `POST /applications/:id/request-sync`
+(the dashboard "Solicitar sincronización" button). Payload:
+`{ syncUrl: "/api/v1/integrations/businesses/sync", requestedAt, requestedBy }`.
+Your handler should answer (200 immediately, sync async) with
+`POST /integrations/businesses/sync` carrying your business list.
+
+> ⚠️ When receiving webhooks in Express use **`express.raw({ type: "*/*" })`**
+> (or `"application/json"`) on that route — `express.json()` destroys the raw
+> bytes the signature is computed over. See [`sas-connect/docs/WEBHOOKS.md`](../sas-connect/docs/WEBHOOKS.md).
 
 ---
 
